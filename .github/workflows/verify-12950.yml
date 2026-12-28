@@ -39,6 +39,18 @@ jobs:
           test "$(git rev-parse HEAD~3)" = "$BASE"
           git diff --check "$BASE" HEAD
           git diff --stat "$BASE" HEAD
+          file=src/renderer/components/chat/SessionChatSurface.tsx
+          python3 - "$file" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          head,tail=p.read_text().split('\tconst composerNotice = useMemo(')
+          assert tail.count('commands.resetSwitchAndContinueError')==2
+          p.write_text(head+'\tconst { resetSwitchAndContinueError } = commands;\n\tconst composerNotice = useMemo('+tail.replace('commands.resetSwitchAndContinueError','resetSwitchAndContinueError'))
+          PY
+          git add -- "$file"
+          git diff --cached --check
+          git diff --cached -U1
+          test "$(git write-tree)" = "520e5c504b9d159a2f7d16a535999ca959c3191a"
           npm ci --no-audit --no-fund
           (cd ../packages/product-ui && npm ci --no-audit --no-fund)
       - name: Prove failure on original implementation
@@ -46,13 +58,16 @@ jobs:
         run: |
           dir=src/renderer/components/chat
           git restore --source="$BASE" -- "$dir/SessionChatSurface.tsx" "$dir/AgentSwitchPicker.tsx"
-          trap 'git restore --source=HEAD -- "$dir/SessionChatSurface.tsx" "$dir/AgentSwitchPicker.tsx"' EXIT
+          trap 'git restore -- "$dir/SessionChatSurface.tsx" "$dir/AgentSwitchPicker.tsx"' EXIT
           if NO_COLOR=1 npx vitest run "$dir/SessionChatSurface.test.tsx" -t "ignores a second click on Dismiss" --reporter=verbose > "$RUNNER_TEMP/red.log" 2>&1; then
             cat "$RUNNER_TEMP/red.log"
             exit 1
           fi
           tail -80 "$RUNNER_TEMP/red.log"
-          grep -q 'switchAndContinue).*not.toHaveBeenCalled' "$RUNNER_TEMP/red.log"
+          grep -Fq 'expect(conversationCommandState.switchAndContinue).not.' "$RUNNER_TEMP/red.log"
+          grep -Fq 'Number of calls: 1' "$RUNNER_TEMP/red.log"
+          grep -Fq '"expectedTurnId": "t-run"' "$RUNNER_TEMP/red.log"
+          grep -Fq '"model": "gpt-5.4"' "$RUNNER_TEMP/red.log"
       - name: Test published files
         if: "!cancelled() && matrix.check == 'regression'"
         run: |
@@ -149,8 +164,8 @@ jobs:
           dir=src/renderer/components/chat
           failed=0
           for version in before after; do
-            if [ "$version" = before ]; then rev="$BASE"; else rev="$TARGET"; fi
-            git restore --source="$rev" -- "$dir/SessionChatSurface.tsx" "$dir/AgentSwitchPicker.tsx"
+            if [ "$version" = before ]; then source=(--source="$BASE"); else source=(); fi
+            git restore "${source[@]}" -- "$dir/SessionChatSurface.tsx" "$dir/AgentSwitchPicker.tsx"
             VARIANT="$version" AO_SMOKE_BUILT=1 npx playwright test dismiss-proof.spec.ts --retries=0 --workers=1 || failed=1
           done
           exit "$failed"
