@@ -1,0 +1,163 @@
+name: Verify chat dismissal 12950
+on:
+  push:
+    branches: [verify/ao-12950]
+permissions:
+  contents: read
+env:
+  TARGET: 34e315fb8709b0aeaf9035b04db4c7293481fd4f
+  BASE: 07d27968f43a84e89cf0fa258aef29390685363b
+  CI: 'true'
+jobs:
+  verify:
+    if: github.repository == 'prathadox/agent-orchestrator'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [regression, lint, build, visual, smoke, unit1, unit2, unit3, unit4, unit5]
+    env:
+      TASK: ${{ matrix.check }}
+    defaults:
+      run:
+        working-directory: frontend
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ env.TARGET }}
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+      - name: Verify checkout and install locked dependencies
+        run: |
+          git log -4 --format="%H %s"
+          test "$(git rev-parse HEAD)" = "$TARGET"
+          test "$(git rev-parse HEAD~3)" = "$BASE"
+          git diff --check "$BASE" HEAD
+          git diff --stat "$BASE" HEAD
+          npm ci --no-audit --no-fund
+          (cd ../packages/product-ui && npm ci --no-audit --no-fund)
+      - name: Prove failure on original implementation
+        if: matrix.check == 'regression'
+        run: |
+          dir=src/renderer/components/chat
+          git restore --source="$BASE" -- "$dir/SessionChatSurface.tsx" "$dir/AgentSwitchPicker.tsx"
+          trap 'git restore --source=HEAD -- "$dir/SessionChatSurface.tsx" "$dir/AgentSwitchPicker.tsx"' EXIT
+          if NO_COLOR=1 npx vitest run "$dir/SessionChatSurface.test.tsx" -t "ignores a second click on Dismiss" --reporter=verbose > "$RUNNER_TEMP/red.log" 2>&1; then
+            cat "$RUNNER_TEMP/red.log"
+            exit 1
+          fi
+          tail -80 "$RUNNER_TEMP/red.log"
+          grep -q 'switchAndContinue).*not.toHaveBeenCalled' "$RUNNER_TEMP/red.log"
+      - name: Test published files
+        if: "!cancelled() && matrix.check == 'regression'"
+        run: |
+          git diff --exit-code -- src/renderer/components/chat
+          npx vitest run src/renderer/components/chat/SessionChatSurface.test.tsx src/renderer/design-system-guard.test.ts
+      - name: Typecheck and lint
+        if: matrix.check == 'lint'
+        run: |
+          export AO_LINT_BASE="$BASE"
+          failed=0
+          for step in typecheck typecheck:e2e lint:types lint:design lint:deps lint:hooks; do
+            echo "::group::$step"
+            if npm run "$step"; then echo "$step passed" >> "$GITHUB_STEP_SUMMARY"; else echo "$step failed" >> "$GITHUB_STEP_SUMMARY"; failed=1; fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        if: matrix.check == 'build'
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+      - name: Build unsigned Linux desktop app
+        if: matrix.check == 'build'
+        run: npm run build
+      - name: Run full frontend test suite in five shards
+        if: startsWith(matrix.check, 'unit')
+        run: |
+          npm run browser-runtime:prepare -- --quiet
+          export AO_AGENT_BROWSER_TEST_BINARY="$PWD/agent-browser/agent-browser"
+          npm test -- --shard="${TASK#unit}/5"
+      - name: Install pinned Chromium
+        if: matrix.check == 'visual' || matrix.check == 'smoke'
+        run: npx playwright install --with-deps chromium
+      - name: Build and test the renderer
+        if: matrix.check == 'smoke'
+        run: AO_SMOKE_BUILT=1 npm run test:e2e:renderer -- --workers=4
+      - name: Compare double clicks using the renderer and sample chat
+        if: matrix.check == 'visual'
+        run: |
+          mkdir -p evidence
+          sed '/^async function installStoppableConversation/,$d' e2e/chat-continue.spec.ts > e2e/dismiss-proof.spec.ts
+          cat >> e2e/dismiss-proof.spec.ts <<'SPEC'
+          test("dismissal during a running reply", async ({page}) => {
+            test.setTimeout(90000);
+            const variant = process.env.VARIANT;
+            await page.setViewportSize({width:1440,height:900});
+            await page.emulateMedia({reducedMotion:"reduce",colorScheme:"dark"});
+            await installFakeAgent(page,{workers:[{id:sessionId,provider:"codex",title:"Switch retry",mode:"chat"}]});
+            const snap = snapshot("running");
+            Object.assign(snap.turns[0],{model:"gpt-5.3"});
+            Object.assign(snap.settings,{model:"gpt-5.4",approvalMode:"auto"});
+            let requests=0;
+            await page.route("**/api/v1/sessions/"+sessionId+"/**",async route=>{
+              const path=new URL(route.request().url()).pathname;
+              if(path.endsWith("/conversation/switch-and-continue") && route.request().method()==="POST"){
+                requests++;
+                return route.fulfill({status:409,json:{error:"conflict",code:"CONFLICT",message:"Switch failed"}});
+              }
+              if(path.endsWith("/conversation")) return route.fulfill({json:snap});
+              if(path.endsWith("/conversation/models")) return route.fulfill({json:{models:[{id:"gpt-5.3",displayName:"GPT-5.3"},{id:"gpt-5.4",displayName:"GPT-5.4"}],selected:{model:"gpt-5.4"}}});
+              if(path.endsWith("/conversation/skills")) return route.fulfill({json:{skills:[]}});
+              if(path.endsWith("/workspace/files")) return route.fulfill({json:{files:[],truncated:false}});
+              if(path.endsWith("/interface-transition")) return route.fulfill({json:{supported:true,targetMode:"tui"}});
+              return route.fulfill({status:404,json:{error:{code:"NOT_FOUND",message:"not found"}}});
+            });
+            const shot=async (id:string)=>page.screenshot({path:"evidence/"+variant+"-"+id+".png",animations:"disabled"});
+            try {
+              await page.goto("/#/projects/fake-proj/sessions/"+sessionId);
+              const button=page.getByRole("button",{name:"Switch & continue",exact:true});
+              await button.click({timeout:30000});
+              const dismiss=page.getByRole("alert").getByRole("button",{name:"Dismiss"});
+              await expect(dismiss).toBeVisible();
+              await page.waitForTimeout(600);
+              await shot("1-error");
+              const box=await dismiss.boundingBox();
+              if(!box) throw Error("Missing Dismiss bounds");
+              const x=box.x+box.width/2,y=box.y+box.height/2;
+              await page.mouse.click(x,y);
+              await expect(dismiss).toBeHidden({timeout:1000});
+              const moved=await button.boundingBox();
+              if(!moved || x<moved.x || x>moved.x+moved.width || y<moved.y || y>moved.y+moved.height) throw Error("Switch did not move under the pointer");
+              await page.mouse.click(x,y);
+              await page.waitForTimeout(800);
+              console.log(variant,"total switch requests",requests);
+              await shot("2-after");
+              expect(requests).toBe(variant==="before"?2:1);
+              if(variant==="after"){
+                await button.click();
+                await expect.poll(()=>requests).toBe(2);
+              }
+            } finally { await shot("3-final"); }
+          });
+          SPEC
+          dir=src/renderer/components/chat
+          failed=0
+          for version in before after; do
+            if [ "$version" = before ]; then rev="$BASE"; else rev="$TARGET"; fi
+            git restore --source="$rev" -- "$dir/SessionChatSurface.tsx" "$dir/AgentSwitchPicker.tsx"
+            VARIANT="$version" AO_SMOKE_BUILT=1 npx playwright test dismiss-proof.spec.ts --retries=0 --workers=1 || failed=1
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled() && matrix.check == 'visual'"
+        with:
+          name: matched-chat-screenshots
+          path: frontend/evidence/*.png
+          retention-days: 7
+          if-no-files-found: error
