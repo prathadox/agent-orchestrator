@@ -5,8 +5,8 @@ on:
 permissions:
   contents: read
 env:
-  TARGET: 34e315fb8709b0aeaf9035b04db4c7293481fd4f
-  BASE: 07d27968f43a84e89cf0fa258aef29390685363b
+  TARGET: ca85c21249114c9f44512da59938beb5c68d4d84
+  BASE: 36c1dfdb9e3929ce84eec5313b26641f6c1542ff
   CI: 'true'
 jobs:
   verify:
@@ -36,21 +36,10 @@ jobs:
         run: |
           git log -4 --format="%H %s"
           test "$(git rev-parse HEAD)" = "$TARGET"
-          test "$(git rev-parse HEAD~3)" = "$BASE"
+          test "$(git rev-parse HEAD^2)" = "$BASE"
           git diff --check "$BASE" HEAD
           git diff --stat "$BASE" HEAD
-          file=src/renderer/components/chat/SessionChatSurface.tsx
-          python3 - "$file" <<'PY'
-          import pathlib,sys
-          p=pathlib.Path(sys.argv[1])
-          head,tail=p.read_text().split('\tconst composerNotice = useMemo(')
-          assert tail.count('commands.resetSwitchAndContinueError')==2
-          p.write_text(head+'\tconst { resetSwitchAndContinueError } = commands;\n\tconst composerNotice = useMemo('+tail.replace('commands.resetSwitchAndContinueError','resetSwitchAndContinueError'))
-          PY
-          git add -- "$file"
-          git diff --cached --check
-          git diff --cached -U1
-          test "$(git write-tree)" = "520e5c504b9d159a2f7d16a535999ca959c3191a"
+          test "$(git rev-parse HEAD^{tree})" = "bc12efdc2bae130bacdab5d13bbde684247f923e"
           npm ci --no-audit --no-fund
           (cd ../packages/product-ui && npm ci --no-audit --no-fund)
       - name: Prove failure on original implementation
